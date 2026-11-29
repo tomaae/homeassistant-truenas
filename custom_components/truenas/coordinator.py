@@ -24,6 +24,23 @@ from .const import DOMAIN
 _LOGGER = logging.getLogger(__name__)
 
 
+def _is_missing_method(response) -> bool:
+    """Return True if API response is a JSON-RPC "method not found" error."""
+    if not isinstance(response, dict) or not isinstance(response.get("error"), dict):
+        return False
+
+    error = response["error"]
+    reason = ""
+    if isinstance(error.get("data"), dict):
+        reason = str(error["data"].get("reason", ""))
+
+    return (
+        error.get("code") == -32601
+        or "Method does not exist" in reason
+        or "Method does not exist" in str(error.get("message", ""))
+    )
+
+
 # ---------------------------
 #   TrueNASControllerData
 # ---------------------------
@@ -72,6 +89,7 @@ class TrueNASCoordinator(DataUpdateCoordinator[None]):
         self._is_virtual = False
         self._version_major = 0
         self._version_minor = 0
+        self._update_status_api: bool | None = None
 
     # ---------------------------
     #   connected
@@ -267,12 +285,53 @@ class TrueNASCoordinator(DataUpdateCoordinator[None]):
         )
 
     # ---------------------------
+    #   uses_update_status_api
+    # ---------------------------
+    @property
+    def uses_update_status_api(self) -> bool:
+        """Return True if TrueNAS uses update.status/update.run (25.10+)."""
+        if self._update_status_api is None:
+            return (self._version_major, self._version_minor) >= (25, 10)
+
+        return self._update_status_api
+
+    # ---------------------------
     #   get_updatecheck
     # ---------------------------
     def get_updatecheck(self) -> None:
+        """Check if system update is available."""
+        if self.uses_update_status_api:
+            self._get_updatecheck_status()
+        else:
+            self._get_updatecheck_legacy()
+
+        if not self.api.connected():
+            return
+
+        if (
+            self.ds["system_info"].get("update_version", "unknown") == "unknown"
+            and self.ds["system_info"]["version"]
+        ):
+            self.ds["system_info"]["update_version"] = self.ds["system_info"]["version"]
+
+    # ---------------------------
+    #   _get_updatecheck_legacy
+    # ---------------------------
+    def _get_updatecheck_legacy(self) -> None:
+        """Check for update using update.check_available (TrueNAS < 25.10)."""
+        source = self.api.query("update.check_available")
+        if _is_missing_method(source):
+            # Version detection was wrong or TrueNAS was upgraded while running
+            _LOGGER.info(
+                "TrueNAS update.check_available is not available, using update.status"
+            )
+            self._update_status_api = True
+            self._get_updatecheck_status()
+            return
+
         self.ds["system_info"] = parse_api(
             data=self.ds["system_info"],
-            source=self.api.query("update.check_available"),
+            source=source,
             vals=[
                 {
                     "name": "update_status",
@@ -290,15 +349,46 @@ class TrueNASCoordinator(DataUpdateCoordinator[None]):
         if not self.api.connected():
             return
 
-        if (
-            self.ds["system_info"]["update_version"] == "unknown"
-            and self.ds["system_info"]["version"]
-        ):
-            self.ds["system_info"]["update_version"] = self.ds["system_info"]["version"]
-
         self.ds["system_info"]["update_available"] = (
             self.ds["system_info"]["update_status"] == "AVAILABLE"
         )
+
+    # ---------------------------
+    #   _get_updatecheck_status
+    # ---------------------------
+    def _get_updatecheck_status(self) -> None:
+        """Check for update using update.status (TrueNAS 25.10+)."""
+        source = self.api.query("update.status")
+        if not self.api.connected():
+            return
+
+        if _is_missing_method(source) and self._update_status_api is None:
+            self._update_status_api = False
+            self._get_updatecheck_legacy()
+            return
+
+        if not isinstance(source, dict) or "code" not in source:
+            # Query failed, keep previously known values
+            return
+
+        if source.get("code") != "NORMAL" or not isinstance(source.get("status"), dict):
+            error = source.get("error") or {}
+            _LOGGER.debug(
+                "TrueNAS update status unavailable: %s",
+                error.get("reason", source.get("code")),
+            )
+            self.ds["system_info"]["update_status"] = str(source.get("code"))
+            return
+
+        new_version = source["status"].get("new_version")
+        if isinstance(new_version, dict) and new_version.get("version"):
+            self.ds["system_info"]["update_status"] = "AVAILABLE"
+            self.ds["system_info"]["update_version"] = str(new_version["version"])
+            self.ds["system_info"]["update_available"] = True
+        else:
+            self.ds["system_info"]["update_status"] = "UNAVAILABLE"
+            self.ds["system_info"]["update_version"] = self.ds["system_info"]["version"]
+            self.ds["system_info"]["update_available"] = False
 
     # ---------------------------
     #   get_systemstats
