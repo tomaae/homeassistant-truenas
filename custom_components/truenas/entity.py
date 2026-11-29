@@ -120,7 +120,19 @@ class TrueNASEntity(CoordinatorEntity[TrueNASCoordinator], Entity):
             if dev_group in self._data:
                 dev_group = self._data[dev_group]
 
-        self.entity_id = f"{platform.domain}.{self._inst.lower()}_{slugify(str(dev_group).lower())}_{slugify(str(self.name).lower())}"
+        # Join only non-empty parts, unnamed entities would otherwise end up with
+        # an invalid entity ID ending in "_". Entities already registered keep
+        # their entity ID from the entity registry.
+        object_id = "_".join(
+            part
+            for part in (
+                self._inst.lower(),
+                slugify(str(dev_group).lower()),
+                slugify(str(self.name).lower()),
+            )
+            if part
+        )
+        self.entity_id = f"{platform.domain}.{object_id}"
 
     @callback
     def _handle_coordinator_update(self) -> None:
