@@ -10,6 +10,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import ATTR_ATTRIBUTION, CONF_HOST, CONF_NAME
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import (
+    device_registry as dr,
     entity_platform as ep,
     entity_registry as er,
 )
@@ -206,11 +207,35 @@ class TrueNASEntity(CoordinatorEntity[TrueNASCoordinator], Entity):
                 name=dev_group,
                 model=f"{self.coordinator.data['system_info']['system_product']}",
                 manufacturer=f"{self.coordinator.data['system_info']['system_manufacturer']}",
-                via_device=(
-                    DOMAIN,
-                    f"{self._inst}_{self.coordinator.data['system_info']['hostname']}",
-                ),
+                **self._via_device_info(),
             )
+
+    def _via_device_info(self) -> dict[str, Any]:
+        """Return link to the System device.
+
+        Home Assistant deprecated via_device in favor of via_device_id, which needs
+        the registry id of the parent device. Older versions, or a parent that is
+        not registered yet, use via_device.
+        """
+        via_device = (
+            DOMAIN,
+            f"{self._inst}_{self.coordinator.data['system_info']['hostname']}",
+        )
+        if self.hass is not None and "via_device_id" in getattr(
+            DeviceInfo, "__dataclass_fields__", {}
+        ):
+            device_registry = dr.async_get(self.hass)
+            if hasattr(device_registry, "async_get_device_by_identifier"):
+                parent = device_registry.async_get_device_by_identifier(
+                    via_device, self._config_entry.entry_id
+                )
+            else:
+                parent = device_registry.async_get_device(identifiers={via_device})
+
+            if parent is not None:
+                return {"via_device_id": parent.id}
+
+        return {"via_device": via_device}
 
     @property
     def extra_state_attributes(self) -> Mapping[str, Any]:
